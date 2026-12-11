@@ -28,6 +28,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -337,7 +340,7 @@ void LocalhostBridge::setPortShared(uint16_t port, bool shared, const QString &m
       closeTunnelsForPort(port);
       changed = true;
     }
-    if (!m_scannedPorts.contains(port) && m_manualPorts.remove(port) > 0) {
+    if (!m_scannedPorts.contains(port) && m_manualPorts.remove(port)) {
       changed = true;
     }
   }
@@ -438,7 +441,7 @@ void LocalhostBridge::handleBridgeIncomingConnection()
 
     connect(sock, &QTcpSocket::readyRead, this, [this, sock]() { processIncomingHeader(sock); });
     connect(sock, &QTcpSocket::disconnected, this, [this, sock]() {
-      if (m_pendingSockets.remove(sock) > 0) {
+      if (m_pendingSockets.remove(sock)) {
         sock->deleteLater();
       }
     });
@@ -853,7 +856,7 @@ void LocalhostBridge::pipeSockets(QTcpSocket *a, QTcpSocket *b, uint16_t port, b
         m_serverTunnelCounts[port] = cur - 1;
       }
     } else if (m_clientListeners.contains(port)) {
-      m_clientListeners[port].activeTunnels = std::max(0, m_clientListeners[port].activeTunnels - 1);
+      m_clientListeners[port].activeTunnels = (std::max)(0, m_clientListeners[port].activeTunnels - 1);
     }
 
     if (a->state() != QAbstractSocket::UnconnectedState) {
