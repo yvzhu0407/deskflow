@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: 2026 Deskflow Developers
+# SPDX-License-Identifier: MIT
+
+name: Build Bridge Packages (macOS & Windows)
+
+on:
+  push:
+    branches:
+      - "feat/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PACKAGE_PREFIX: "deskflow"
+  DESKFLOW_PACKAGE_VERSION: "bridge"
+  CMAKE_CONFIGURE: "cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON"
+
+jobs:
+  build-packages:
+    name: ${{ matrix.target.name }}
+    runs-on: ${{ matrix.target.runs-on }}
+    timeout-minutes: ${{ matrix.target.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: "macos-arm64"
+            runs-on: macos-15
+            timeout: 25
+            qt-version: 6.12
+            config-args: '-DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=14'
+
+          - name: "windows-2022-x64"
+            runs-on: "windows-2022"
+            timeout: 35
+            config-args: "-G Ninja"
+            vcpkg-triplet: x64-windows-release
+            arch: "amd64"
+            qt-version: 6.12
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream tags for version metadata
+        shell: bash
+        run: git fetch https://github.com/deskflow/deskflow.git --tags --force || true
+
+      - name: Setup VC++ environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: ${{ matrix.target.arch }}
+          spectre: true
+
+      - name: Install dependencies
+        id: get-deps
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: ${{ matrix.target.qt-version }}
+          vcpkg-triplet: ${{ matrix.target.vcpkg-triplet }}
+          like: ""
+
+      - name: Configure
+        run: ${{ env.CMAKE_CONFIGURE }} ${{ matrix.target.config-args }} ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}"
+
+      - name: Build & Package
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            cmake --build build --config Release -j8 --target package
+          else
+            cmake --build build --config Release -j8
+            packaged=false
+            for i in $(seq 1 5); do
+              if cmake --build build --config Release -j8 --target package; then
+                echo "Package successful"
+                packaged=true
+                break
+              else
+                echo "Package attempt $i failed"
+                sleep 1
+              fi
+            done
+            if [ "$packaged" != true ]; then
+              echo "Packaging failed after 5 attempts" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ env.PACKAGE_PREFIX }}-${{ matrix.target.name }}
+          path: ${{ github.workspace }}/build/deskflow[-_]*.*

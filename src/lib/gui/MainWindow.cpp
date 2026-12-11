@@ -17,6 +17,7 @@
 #include "dialogs/ClientConfigDialog.h"
 #include "dialogs/FingerprintDialog.h"
 #include "dialogs/HelpDialog.h"
+#include "dialogs/PortBridgeDialog.h"
 #include "dialogs/ServerConfigDialog.h"
 #include "dialogs/SettingsDialog.h"
 
@@ -28,6 +29,7 @@
 #include "gui/TlsUtility.h"
 #include "gui/core/CoreProcess.h"
 #include "gui/ipc/DaemonIpcClient.h"
+#include "gui/net/LocalhostBridge.h"
 #include "gui/widgets/LogDock.h"
 #include "net/FingerprintDatabase.h"
 #include "widgets/StatusBar.h"
@@ -81,6 +83,8 @@ MainWindow::MainWindow()
       m_actionRestartCore{new QAction(this)},
       m_actionStopCore{new QAction(this)},
       m_actionShowHelp{new QAction(this)},
+      m_actionPortBridge{new QAction(this)},
+      m_localhostBridge{new LocalhostBridge(this)},
       m_networkMonitor{new NetworkMonitor(this)}
 {
   ui->setupUi(this);
@@ -124,6 +128,10 @@ MainWindow::MainWindow()
   m_actionShowHelp->setIcon(QIcon::fromTheme(QStringLiteral("question")));
   m_actionShowHelp->setMenuRole(QAction::NoRole);
   m_actionShowHelp->setShortcut(QKeySequence::HelpContents);
+
+  m_actionPortBridge->setIcon(QIcon::fromTheme(QStringLiteral("network-connect")));
+  m_actionPortBridge->setMenuRole(QAction::NoRole);
+  m_actionPortBridge->setText(QStringLiteral("Localhost Bridge..."));
 
   // Setup the Instance Checking
   // In case of a previous crash remove first
@@ -171,6 +179,9 @@ MainWindow::~MainWindow()
   if (m_networkMonitor) {
     m_networkMonitor->stopMonitoring();
   }
+  if (m_localhostBridge) {
+    m_localhostBridge->stop();
+  }
 
   m_guiDupeChecker->close();
   m_coreProcess.cleanup();
@@ -203,6 +214,12 @@ void MainWindow::setupControls()
 
   ui->btnConfigureServer->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
   ui->btnConfigureClient->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
+
+  m_btnPortBridge = new QPushButton(QStringLiteral("Localhost Bridge"), ui->horizontalWidget);
+  m_btnPortBridge->setMinimumHeight(32);
+  m_btnPortBridge->setMaximumHeight(32);
+  m_btnPortBridge->setIcon(QIcon::fromTheme(QStringLiteral("network-connect")));
+  ui->horizontalLayout_6->insertWidget(0, m_btnPortBridge);
 
   if (Settings::value(Settings::Core::LastVersion).toString() != kVersion) {
     Settings::setValue(Settings::Core::LastVersion, kVersion);
@@ -269,6 +286,9 @@ void MainWindow::connectSlots()
   connect(m_actionRestartCore, &QAction::triggered, this, &MainWindow::resetCore);
   connect(m_actionStopCore, &QAction::triggered, this, &MainWindow::stopCore);
   connect(m_actionShowHelp, &QAction::triggered, this, &MainWindow::showHelpViewer);
+  connect(m_actionPortBridge, &QAction::triggered, this, &MainWindow::openPortBridgeDialog);
+  connect(m_btnPortBridge, &QPushButton::clicked, this, &MainWindow::openPortBridgeDialog);
+  connect(m_localhostBridge, &LocalhostBridge::stateChanged, this, &MainWindow::updatePortBridgeBadge);
 
   // Mac os tray will only show a menu
   if (!deskflow::platform::isMac())
@@ -557,6 +577,7 @@ void MainWindow::updateModeControls()
 
   if (isServer || isClient)
     updateModeControlLabels();
+  syncLocalhostBridge();
 }
 
 void MainWindow::updateModeControlLabels()
@@ -676,6 +697,7 @@ void MainWindow::createMenuBar()
   m_menuEdit->addAction(m_actionSettings);
 
   m_menuView->addAction(m_logDock->toggleViewAction());
+  m_menuView->addAction(m_actionPortBridge);
 
   m_menuHelp->addAction(m_actionAbout);
   m_menuHelp->addAction(m_actionShowHelp);
@@ -693,8 +715,10 @@ void MainWindow::setupTrayIcon()
 {
   auto trayMenu = new QMenu(this);
   trayMenu->addActions(
-      {m_actionStartCore, m_actionRestartCore, m_actionStopCore, m_actionMinimize, m_actionRestore, m_actionTrayQuit}
+      {m_actionStartCore, m_actionRestartCore, m_actionStopCore, m_actionPortBridge, m_actionMinimize, m_actionRestore,
+       m_actionTrayQuit}
   );
+  trayMenu->insertSeparator(m_actionPortBridge);
   trayMenu->insertSeparator(m_actionMinimize);
   trayMenu->insertSeparator(m_actionTrayQuit);
   m_trayIcon->setContextMenu(trayMenu);
@@ -995,6 +1019,7 @@ void MainWindow::coreProcessStateChanged(ProcessState state)
     m_actionStopCore->setEnabled(false);
   }
   updateModeControlLabels();
+  syncLocalhostBridge();
 }
 
 void MainWindow::coreConnectionStateChanged(ConnectionState state)
@@ -1268,6 +1293,7 @@ void MainWindow::remoteHostChanged(const QString &newRemoteHost)
   } else {
     Settings::setValue(Settings::Client::RemoteHost, newRemoteHost);
   }
+  syncLocalhostBridge();
 }
 
 void MainWindow::updateIpLabel(const QStringList &addresses)
@@ -1352,6 +1378,59 @@ void MainWindow::showHelpViewer() const
     dialogHelp.exec();
   } else {
     QDesktopServices::openUrl(m_helpPath);
+  }
+}
+
+void MainWindow::syncLocalhostBridge()
+{
+  if (m_localhostBridge == nullptr) {
+    return;
+  }
+
+  const auto mode = m_coreProcess.mode();
+  const int rawPort = Settings::value(Settings::Core::Port).toInt();
+  const uint16_t corePort =
+      (rawPort > 0 && rawPort < 65535) ? static_cast<uint16_t>(rawPort) : static_cast<uint16_t>(24800);
+
+  if (mode == CoreMode::Server) {
+    const QString bindInterface = Settings::value(Settings::Core::Interface).toString();
+    m_localhostBridge->configureServer(corePort, bindInterface);
+  } else if (mode == CoreMode::Client && m_coreProcess.isStarted()) {
+    const QString remoteHost = ui->cbHostname->currentText().trimmed().isEmpty()
+                                   ? Settings::value(Settings::Client::RemoteHost).toString()
+                                   : ui->cbHostname->currentText().trimmed();
+    if (!remoteHost.isEmpty()) {
+      m_localhostBridge->configureClient(remoteHost, corePort);
+    } else {
+      m_localhostBridge->stop();
+    }
+  } else {
+    m_localhostBridge->stop();
+  }
+  updatePortBridgeBadge();
+}
+
+void MainWindow::openPortBridgeDialog()
+{
+  if (m_portBridgeDialog == nullptr) {
+    m_portBridgeDialog = new PortBridgeDialog(m_localhostBridge, this);
+  }
+  m_portBridgeDialog->refreshUi();
+  m_portBridgeDialog->show();
+  m_portBridgeDialog->raise();
+  m_portBridgeDialog->activateWindow();
+}
+
+void MainWindow::updatePortBridgeBadge()
+{
+  if (m_btnPortBridge == nullptr || m_localhostBridge == nullptr) {
+    return;
+  }
+  const int count = m_localhostBridge->activePortCount();
+  if (count > 0) {
+    m_btnPortBridge->setText(QStringLiteral("Localhost Bridge (%1)").arg(count));
+  } else {
+    m_btnPortBridge->setText(QStringLiteral("Localhost Bridge"));
   }
 }
 

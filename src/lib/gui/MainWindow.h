@@ -28,10 +28,16 @@
 class QAction;
 class QMenu;
 class QLocalServer;
+class QPushButton;
 
 class DeskflowApplication;
 class LogDock;
 class StatusBar;
+
+namespace deskflow::gui {
+class LocalhostBridge;
+class PortBridgeDialog;
+}
 
 namespace Ui {
 class MainWindow;
@@ -144,6 +150,9 @@ private:
   void updateTimeoutDelay(int newDelay);
   void setHelpFilePath();
   void showHelpViewer() const;
+  void syncLocalhostBridge();
+  void openPortBridgeDialog();
+  void updatePortBridgeBadge();
 
   bool canRunCore() const;
 
@@ -202,6 +211,10 @@ private:
   QAction *m_actionRestartCore = nullptr;
   QAction *m_actionStopCore = nullptr;
   QAction *m_actionShowHelp = nullptr;
+  QAction *m_actionPortBridge = nullptr;
+  QPushButton *m_btnPortBridge = nullptr;
+  deskflow::gui::LocalhostBridge *m_localhostBridge = nullptr;
+  deskflow::gui::PortBridgeDialog *m_portBridgeDialog = nullptr;
 
   // Network monitoring
   NetworkMonitor *m_networkMonitor = nullptr;

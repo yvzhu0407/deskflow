@@ -63,6 +63,8 @@ add_library(${target} STATIC
   dialogs/HotkeyDialog.cpp
   dialogs/HotkeyDialog.h
   dialogs/HotkeyDialog.ui
+  dialogs/PortBridgeDialog.cpp
+  dialogs/PortBridgeDialog.h
   dialogs/ServerConfigDialog.cpp
   dialogs/ServerConfigDialog.h
   dialogs/ServerConfigDialog.ui
@@ -75,6 +77,8 @@ add_library(${target} STATIC
   ipc/DaemonIpcClient.h
   ipc/CoreIpcClient.cpp
   ipc/CoreIpcClient.h
+  net/LocalhostBridge.cpp
+  net/LocalhostBridge.h
   validators/AliasValidator.cpp
   validators/AliasValidator.h
   validators/ComputerDuplicationsValidator.cpp
@@ -123,4 +127,7 @@ target_link_libraries(${target}
     platform
     net
     Qt6::Widgets
+    Qt6::Network
+  PRIVATE
+    $<$<BOOL:${WIN32}>:iphlpapi ws2_32>
 )

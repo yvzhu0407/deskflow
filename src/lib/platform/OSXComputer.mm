@@ -33,9 +33,12 @@
 #include "platform/OSXPasteboardPeeker.h"
 #include "platform/OSXScreenSaver.h"
 
+#include <AppKit/AppKit.h>
 #include <AppKit/NSEvent.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
+#include <cmath>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -65,6 +68,132 @@ static const double kCarbonLoopWaitTimeout = 10.0;
 static inline bool needsEventNumber()
 {
   return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27;
+}
+
+static NSMutableArray<NSWindow *> *s_cursorShields = nil;
+static NSCursor *s_blankCursor = nil;
+
+static NSCursor *ensureBlankCursor()
+{
+  if (s_blankCursor == nil) {
+    NSImage *blank = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+    s_blankCursor = [[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
+#if !__has_feature(objc_arc)
+    [blank release];
+#endif
+  }
+  return s_blankCursor;
+}
+
+@interface DeskflowCursorShieldView : NSView
+@end
+
+@implementation DeskflowCursorShieldView
+- (void)updateTrackingAreas
+{
+  [super updateTrackingAreas];
+  for (NSTrackingArea *area in [self trackingAreas]) {
+    [self removeTrackingArea:area];
+  }
+  NSTrackingAreaOptions opts =
+      NSTrackingCursorUpdate | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+  NSTrackingArea *trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                              options:opts
+                                                                owner:self
+                                                             userInfo:nil];
+  [self addTrackingArea:trackingArea];
+#if !__has_feature(objc_arc)
+  [trackingArea release];
+#endif
+}
+
+- (void)cursorUpdate:(NSEvent *)event
+{
+  (void)event;
+  [ensureBlankCursor() set];
+}
+
+- (void)resetCursorRects
+{
+  [super resetCursorRects];
+  [self addCursorRect:self.bounds cursor:ensureBlankCursor()];
+}
+@end
+
+static void setBlankCursorOnMain()
+{
+  [ensureBlankCursor() set];
+}
+
+static void setBlankCursorNow()
+{
+  if (NSThread.isMainThread) {
+    setBlankCursorOnMain();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      setBlankCursorOnMain();
+    });
+  }
+}
+
+static void removeCursorShieldsOnMain()
+{
+  if (s_cursorShields != nil) {
+    for (NSWindow *shield in s_cursorShields) {
+      [shield orderOut:nil];
+    }
+    [s_cursorShields removeAllObjects];
+  }
+  [NSCursor.arrowCursor set];
+}
+
+static void showCursorShields()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (s_cursorShields == nil) {
+      s_cursorShields = [[NSMutableArray alloc] init];
+    }
+    removeCursorShieldsOnMain();
+    for (NSScreen *screen in NSScreen.screens) {
+      NSWindow *shield = [[NSWindow alloc] initWithContentRect:screen.frame
+                                                     styleMask:NSWindowStyleMaskBorderless
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+      shield.releasedWhenClosed = NO;
+      shield.opaque = NO;
+      shield.backgroundColor = NSColor.clearColor;
+      shield.hasShadow = NO;
+      shield.ignoresMouseEvents = NO;
+      shield.level = NSScreenSaverWindowLevel;
+      shield.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
+                                  NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                  NSWindowCollectionBehaviorIgnoresCycle;
+      DeskflowCursorShieldView *view = [[DeskflowCursorShieldView alloc] initWithFrame:screen.frame];
+      shield.contentView = view;
+#if !__has_feature(objc_arc)
+      [view release];
+#endif
+      [shield setFrame:screen.frame display:NO];
+      [shield orderFrontRegardless];
+      [shield invalidateCursorRectsForView:view];
+      [s_cursorShields addObject:shield];
+#if !__has_feature(objc_arc)
+      [shield release];
+#endif
+    }
+    setBlankCursorOnMain();
+  });
+}
+
+static void hideCursorShields()
+{
+  if (NSThread.isMainThread) {
+    removeCursorShieldsOnMain();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      removeCursorShieldsOnMain();
+    });
+  }
 }
 
 int getSecureInputEventPID();
@@ -748,6 +877,7 @@ void OSXComputer::enable()
 
 void OSXComputer::disable()
 {
+  hideCursorShields();
   showCursor();
 
   // FIXME -- stop watching jump zones, stop capturing input
@@ -789,7 +919,12 @@ void OSXComputer::disable()
 
 void OSXComputer::enter()
 {
-  m_isOnComputer = true;
+  m_isOnComputer.store(true, std::memory_order_release);
+  if (m_isPrimary) {
+    hideCursorShields();
+    m_rehideAttempts = 0;
+    m_warpPendingEvents = 0;
+  }
   showCursor();
 
   if (m_isPrimary) {
@@ -818,6 +953,33 @@ bool OSXComputer::canLeave()
 
 void OSXComputer::leave()
 {
+  // Mark off-computer immediately so the event tap thread stops leaking events to local apps
+  m_isOnComputer.store(false, std::memory_order_release);
+
+  if (m_isPrimary) {
+    CGEventRef exitEvent = CGEventCreate(nullptr);
+    const CGPoint exitPos = CGEventGetLocation(exitEvent);
+    CFRelease(exitEvent);
+
+    setBlankCursorNow();
+
+    // Move cursor away from the screen edge (menu bar / Dock hot zones) across all Spaces
+    m_parkedCursor = CGPointMake(m_xCenter, m_yCenter);
+    CGWarpMouseCursorPosition(m_parkedCursor);
+
+    CGEventRef parkMove = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, m_parkedCursor, kCGMouseButtonLeft);
+    if (parkMove != nullptr) {
+      CGEventPost(kCGSessionEventTap, parkMove);
+      CFRelease(parkMove);
+    }
+
+    m_warpDelta = CGPointMake(m_parkedCursor.x - exitPos.x, m_parkedCursor.y - exitPos.y);
+    m_warpPendingEvents = kWarpPendingEventLimit;
+
+    showCursorShields();
+    m_rehideAttempts = 1;
+  }
+
   hideCursor();
 
   if (m_isPrimary) {
@@ -828,9 +990,6 @@ void OSXComputer::leave()
     // which re-associates. re-coupled in enter()/disable().
     CGAssociateMouseAndMouseCursorPosition(false);
   }
-
-  // now off computer
-  m_isOnComputer = false;
 }
 
 bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
@@ -1016,6 +1175,45 @@ bool OSXComputer::onMouseMove(CGEventRef event)
     int32_t dy = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
 
     LOG_VERBOSE("mouse delta %+d,%+d", dx, dy);
+
+    if (m_isPrimary) {
+      // Foreground apps or Space transitions can undo mouse disassociation; re-pin and re-freeze immediately
+      CGEventRef liveEvent = CGEventCreate(nullptr);
+      const CGPoint live = CGEventGetLocation(liveEvent);
+      CFRelease(liveEvent);
+      if (std::abs(live.x - m_parkedCursor.x) > 0.5 || std::abs(live.y - m_parkedCursor.y) > 0.5) {
+        CGWarpMouseCursorPosition(m_parkedCursor);
+        CGAssociateMouseAndMouseCursorPosition(false);
+        m_warpDelta = CGPointMake(m_parkedCursor.x - live.x, m_parkedCursor.y - live.y);
+        m_warpPendingEvents = kWarpPendingEventLimit;
+      }
+
+      if (m_rehideAttempts > 0) {
+        CGDisplayShowCursor(m_displayID);
+        CGDisplayHideCursor(m_displayID);
+        if (!CGCursorIsVisible()) {
+          m_rehideAttempts = 0;
+        } else if (m_rehideAttempts < 10) {
+          ++m_rehideAttempts;
+        } else {
+          m_rehideAttempts = 0;
+        }
+      }
+
+      if (m_warpPendingEvents > 0) {
+        const auto warpX = static_cast<int32_t>(std::lround(m_warpDelta.x));
+        const auto warpY = static_cast<int32_t>(std::lround(m_warpDelta.y));
+        const auto realDx = dx - warpX;
+        const auto realDy = dy - warpY;
+        if (std::abs(realDx) + std::abs(realDy) < std::abs(dx) + std::abs(dy)) {
+          dx = realDx;
+          dy = realDy;
+          m_warpPendingEvents = 0;
+        } else {
+          --m_warpPendingEvents;
+        }
+      }
+    }
 
     if (dx != 0 || dy != 0) {
       sendEvent(EventTypes::PrimaryComputerMotionOnSecondary, MotionInfo::alloc(dx, dy));

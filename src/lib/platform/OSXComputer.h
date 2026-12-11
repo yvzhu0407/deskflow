@@ -19,6 +19,7 @@
 #include <mach/mach_interface.h>
 #include <mach/mach_port.h>
 
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <memory>
@@ -222,7 +223,7 @@ private:
   bool m_isPrimary;
 
   // true if mouse has entered the screen
-  bool m_isOnComputer;
+  std::atomic<bool> m_isOnComputer;
 
   // the display
   CGDirectDisplayID m_displayID;
@@ -251,6 +252,11 @@ private:
   std::vector<MouseButtonEventMapType> MouseButtonEventMap;
 
   bool m_cursorHidden;
+  CGPoint m_parkedCursor = CGPointZero;
+  CGPoint m_warpDelta = CGPointZero;
+  int m_warpPendingEvents = 0;
+  int m_rehideAttempts = 0;
+  static constexpr int kWarpPendingEventLimit = 5;
 
   // keyboard stuff
   OSXKeyState *m_keyState;
