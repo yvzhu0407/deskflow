@@ -65,6 +65,8 @@ type BridgeSnapshot struct {
 	RemoteHost         string           `json:"remoteHost"`
 	DownloadsShared    bool             `json:"downloadsShared"`
 	RemoteDownloadsOn  bool             `json:"remoteDownloadsOn"`
+	SyncedFilesCount   int              `json:"syncedFilesCount"`
+	LastSyncedFile     string           `json:"lastSyncedFile"`
 	SharedPorts        []ServerPortItem `json:"sharedPorts"`
 	DetectedPorts      []ServerPortItem `json:"detectedPorts"`
 	ClientPorts        []ClientPortItem `json:"clientPorts"`
@@ -89,6 +91,7 @@ type BridgeService struct {
 	serverName      string
 	remoteHost      string
 	downloadsDir    string
+	dlSync          *DownloadsAutoSync
 	onStateChange   func()
 
 	// Server state
@@ -104,6 +107,7 @@ type BridgeService struct {
 
 	// Client state
 	clientCancel         context.CancelFunc
+	dlSyncCancel         context.CancelFunc
 	controlConnected     bool
 	remoteServerName     string
 	remoteDownloadsOn    bool
@@ -113,7 +117,7 @@ type BridgeService struct {
 }
 
 func NewBridgeService(downloadsDir string, onStateChange func()) *BridgeService {
-	return &BridgeService{
+	b := &BridgeService{
 		downloadsDir:     downloadsDir,
 		onStateChange:    onStateChange,
 		scanned:          make(map[int]ScannedPort),
@@ -126,6 +130,10 @@ func NewBridgeService(downloadsDir string, onStateChange func()) *BridgeService 
 		userDisconnected: make(map[int]bool),
 		clientListeners:  make(map[int]*clientLocalListener),
 	}
+	b.dlSync = NewDownloadsAutoSync(downloadsDir, func() {
+		b.notifyUI()
+	})
+	return b
 }
 
 func isIgnoredProcessName(name string) bool {
@@ -205,6 +213,10 @@ func (b *BridgeService) ApplyConfig(cfg CoreConfig, uiListenPort int) {
 
 func (b *BridgeService) Stop() {
 	b.mu.Lock()
+	if b.dlSyncCancel != nil {
+		b.dlSyncCancel()
+		b.dlSyncCancel = nil
+	}
 	if b.clientCancel != nil {
 		b.clientCancel()
 		b.clientCancel = nil
@@ -368,8 +380,12 @@ func (b *BridgeService) SetPortShared(port int, shared bool, manualLabel string)
 			}
 		}
 		b.sharedSet[port] = true
-		// Requirement 2: Sharing automatically activates the Downloads folder share as well
+		// Sharing automatically activates the Downloads folder share as well
+		wasDlShared := b.downloadsShared
 		b.downloadsShared = true
+		if !wasDlShared {
+			go b.dlSync.CaptureBaseline()
+		}
 	} else {
 		delete(b.sharedSet, port)
 		if _, inScanned := b.scanned[port]; !inScanned {
@@ -386,10 +402,14 @@ func (b *BridgeService) SetPortShared(port int, shared bool, manualLabel string)
 
 func (b *BridgeService) SetDownloadsShared(shared bool) {
 	b.mu.Lock()
+	wasShared := b.downloadsShared
 	b.downloadsShared = shared
 	payload := b.encodeWireStateLocked()
 	b.mu.Unlock()
 
+	if shared && !wasShared {
+		b.dlSync.CaptureBaseline()
+	}
 	b.broadcastSSE(payload)
 	b.notifyUI()
 }
@@ -692,29 +712,18 @@ func (b *BridgeService) handlePeerDownloadsUpload(w http.ResponseWriter, r *http
 		return
 	}
 	name := filepath.Base(r.URL.Query().Get("name"))
-	dest := uniqueDownloadDestination(b.downloadsDir, name)
-	tmpDest := dest + ".part"
+	mtimeMs, _ := strconv.ParseInt(r.URL.Query().Get("mtime"), 10, 64)
 
-	fp, err := os.Create(tmpDest)
+	savedAs, err := b.dlSync.SaveIncomingFile(name, mtimeMs, r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	_, copyErr := io.Copy(fp, r.Body)
-	_ = fp.Close()
-	if copyErr != nil {
-		_ = os.Remove(tmpDest)
-		http.Error(w, copyErr.Error(), http.StatusInternalServerError)
-		return
-	}
-	_ = os.Rename(tmpDest, dest)
-	b.notifyUI()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":       true,
-		"savedAs":  filepath.Base(dest),
-		"fullPath": dest,
+		"ok":      true,
+		"savedAs": savedAs,
 	})
 }
 
@@ -735,6 +744,10 @@ func (b *BridgeService) startClientLoop(remoteHost string, bridgePort int) {
 			b.consumeRemoteSSE(ctx, client, remoteHost, bridgePort)
 
 			b.mu.Lock()
+			if b.dlSyncCancel != nil {
+				b.dlSyncCancel()
+				b.dlSyncCancel = nil
+			}
 			if b.controlConnected || len(b.remoteShared) > 0 || b.remoteDownloadsOn {
 				b.controlConnected = false
 				b.remoteDownloadsOn = false
@@ -800,8 +813,19 @@ func (b *BridgeService) applyWireState(ws BridgeWireState) {
 	}
 
 	b.mu.Lock()
+	wasDlOn := b.remoteDownloadsOn
 	b.remoteServerName = ws.ServerName
 	b.remoteDownloadsOn = ws.DownloadsShared
+	host := b.remoteHost
+	port := b.bridgePort
+	if ws.DownloadsShared && !wasDlOn && b.dlSyncCancel == nil && host != "" {
+		dlCtx, dlCancel := context.WithCancel(context.Background())
+		b.dlSyncCancel = dlCancel
+		go b.startClientDownloadsSyncLoop(dlCtx, host, port)
+	} else if !ws.DownloadsShared && b.dlSyncCancel != nil {
+		b.dlSyncCancel()
+		b.dlSyncCancel = nil
+	}
 	// Reset user-disconnect flag if server unshared a port so re-sharing auto-connects again
 	for p := range b.userDisconnected {
 		if _, stillShared := nextRemote[p]; !stillShared {
@@ -1067,6 +1091,7 @@ func (b *BridgeService) Snapshot() BridgeSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	syncedCount, lastFile := b.dlSync.Stats()
 	snap := BridgeSnapshot{
 		Role:              b.role,
 		BridgePort:        b.bridgePort,
@@ -1076,6 +1101,8 @@ func (b *BridgeService) Snapshot() BridgeSnapshot {
 		RemoteHost:        b.remoteHost,
 		DownloadsShared:   b.downloadsShared,
 		RemoteDownloadsOn: b.remoteDownloadsOn,
+		SyncedFilesCount:  syncedCount,
+		LastSyncedFile:    lastFile,
 		SharedPorts:       []ServerPortItem{},
 		DetectedPorts:     []ServerPortItem{},
 		ClientPorts:       []ClientPortItem{},

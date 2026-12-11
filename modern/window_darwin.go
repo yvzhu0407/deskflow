@@ -141,8 +141,8 @@ func runNativeWindow(url string, onBeforeQuit func()) error {
 		w.Destroy()
 	}()
 
-	w.SetTitle("Deskflow Studio")
-	w.SetSize(960, 680, webview.HintNone)
+	w.SetTitle("Deskflow")
+	w.SetSize(680, 620, webview.HintNone)
 	w.Navigate(url)
 
 	C.setupMacStudioWindow(w.Window())

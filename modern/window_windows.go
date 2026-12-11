@@ -14,9 +14,9 @@ func runNativeWindow(url string, onBeforeQuit func()) error {
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "Deskflow Studio",
-			Width:  960,
-			Height: 680,
+			Title:  "Deskflow",
+			Width:  680,
+			Height: 620,
 			Center: true,
 		},
 	})
@@ -30,7 +30,7 @@ func runNativeWindow(url string, onBeforeQuit func()) error {
 		w.Destroy()
 	}()
 
-	w.SetSize(960, 680, webview2.HintNone)
+	w.SetSize(680, 620, webview2.HintNone)
 	w.Navigate(url)
 
 	requestAppTerminate = func() {
