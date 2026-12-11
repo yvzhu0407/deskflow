@@ -7,6 +7,10 @@ on:
   push:
     branches:
       - "feat/**"
+    paths:
+      - "src/lib/platform/**"
+      - "src/apps/deskflow-core/**"
+      - "deploy/**"
   workflow_dispatch:
 
 concurrency:
